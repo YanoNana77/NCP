@@ -324,10 +324,18 @@ impl Wire {
         }
     }
 
-    /// Reconstruct a `Wire` from a `(tag, cbor_payload)` pair.
+    /// Reconstruct a `Wire` from a `(tag, cbor_payload)` pair. Validates that
+    /// the frame header tag matches the decoded message's own type tag, which
+    /// guards against misrouted or tampered frames.
     pub fn from_tag(tag: u16, payload: Vec<u8>) -> NcpResult<Wire> {
         use crate::canonical::from_cbor;
-        let v = from_cbor(&payload)?;
+        let v: Wire = from_cbor(&payload)?;
+        if v.type_tag() != tag {
+            return Err(NcpError::Transport(format!(
+                "frame tag {tag} does not match message type {}",
+                v.type_tag()
+            )));
+        }
         Ok(v)
     }
 

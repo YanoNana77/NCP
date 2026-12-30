@@ -11,10 +11,8 @@
 //! Ratchet (simplified: no out-of-order buffering beyond a small skip window).
 
 use chacha20poly1305::aead::{Aead, KeyInit};
-use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use rand::RngCore;
 use sha2::Sha256;
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XSecret};
 
@@ -73,7 +71,7 @@ impl DoubleRatchet {
         peer_dh_pub: [u8; 32],
     ) -> NcpResult<Self> {
         let mut me = DoubleRatchet {
-            root_key: [0u8; 32],
+            root_key: *shared_secret,
             send_ck: [0u8; 32],
             recv_ck: [0u8; 32],
             nk: 0,
@@ -82,7 +80,8 @@ impl DoubleRatchet {
             our_dh: our_dh_secret,
             peer_dh: peer_dh_pub,
         };
-        // First DH between our initial ratchet key and the peer's; this is epoch 0.
+        // The X3DH-style initial shared secret seeds the initial root key; the
+        // first DH ratchet then advances it and seeds both symmetric chains.
         let dh_out = me.our_dh.diffie_hellman(&XPublicKey::from(peer_dh_pub));
         me.ratchet_root(dh_out.as_bytes());
         me.nk = 0; // the initial DH defines epoch 0

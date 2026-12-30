@@ -20,8 +20,6 @@ use x25519_dalek::{EphemeralSecret, PublicKey as XPublicKey, StaticSecret as XSe
 use crate::error::{NcpError, NcpResult};
 
 const HK_HPKE: &[u8] = b"ncp-hpke-v1";
-/// AEAD associated data domain separator; set per call site.
-const AD: &[u8] = b"ncp-hpke-aeadd-v1";
 
 /// Seal `plaintext` to `recipient_pk` (their X25519 public key).
 ///
