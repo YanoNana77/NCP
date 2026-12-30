@@ -102,6 +102,7 @@ pub struct NodeCore {
     sessions: HashMap<SocketAddr, PeerSession>,
     by_id: HashMap<NodeId, SocketAddr>,
     served_channels: Vec<ChannelId>,
+    bootstrap: Vec<SocketAddr>,
     now: i64,
 }
 
@@ -138,8 +139,19 @@ impl NodeCore {
             sessions: HashMap::new(),
             by_id: HashMap::new(),
             served_channels,
+            bootstrap: Vec::new(),
             now: now_secs(),
         }
+    }
+
+    /// The bootstrap endpoints to initiate a HELLO handshake with on startup.
+    pub fn bootstrap_targets(&self) -> Vec<SocketAddr> {
+        self.bootstrap.clone()
+    }
+
+    /// Set the bootstrap targets (called before the run loop starts).
+    pub fn set_bootstrap(&mut self, targets: Vec<SocketAddr>) {
+        self.bootstrap = targets;
     }
 
     /// Our mined/fingerprint NodeId.

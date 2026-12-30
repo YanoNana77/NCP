@@ -152,7 +152,7 @@ async fn main() -> Result<()> {
     // --- Node core + transport ------------------------------------------
     let mut cfg = NodeConfig::default();
     cfg.listen_addr = listen;
-    cfg.bootstrap = bootstrap;
+    cfg.bootstrap = bootstrap.clone();
     let core = Arc::new(std::sync::Mutex::new(NodeCore::new(
         identity,
         listen,
@@ -160,6 +160,7 @@ async fn main() -> Result<()> {
         store,
         cfg,
     )));
+    core.lock().unwrap().set_bootstrap(bootstrap);
 
     let shutdown = Arc::new(tokio::sync::Notify::new());
     {

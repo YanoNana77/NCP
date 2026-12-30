@@ -149,8 +149,9 @@ async fn main() -> Result<()> {
         }
         "ping" => {
             banner();
+            // args[0] is the subcommand ("ping"); the target is the next token.
             let target: SocketAddr = args
-                .first()
+                .get(1)
                 .ok_or_else(|| anyhow!("ping needs a peer address like 1.2.3.4:5000"))?
                 .parse()
                 .context("invalid address")?;
