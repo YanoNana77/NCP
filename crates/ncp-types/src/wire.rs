@@ -101,6 +101,42 @@ pub struct StoreReq {
     pub pow_nonce: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreResp {
+    pub ok: bool,
+    pub reason: String,
+}
+
+/// Advertise that the listed contacts serve/hold `key` (design §4.4 PROVIDE).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvideReq {
+    pub key: Id32,
+    pub contacts: Vec<Contact>,
+    pub publisher_pk: Vec<u8>,
+    pub ts: i64,
+    pub pow_nonce: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvideResp {
+    pub ok: bool,
+    pub reason: String,
+}
+
+/// Ask a peer to return the full contacts (with endpoints) for known node ids,
+/// used to fill endpoint gaps after a FIND_NODE (design §4.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactBodiesReq {
+    pub ids: Vec<NodeId>,
+    pub nonce: u64,
+    pub ts: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactBodiesResp {
+    pub bodies: Vec<Contact>,
+}
+
 // ---------------------------------------------------------------------------
 // Sync layer (design §5)
 // ---------------------------------------------------------------------------
@@ -232,6 +268,11 @@ pub enum Wire {
     FindValueReq(FindValueReq),
     FindValueResp(FindValueResp),
     StoreReq(StoreReq),
+    StoreResp(StoreResp),
+    ProvideReq(ProvideReq),
+    ProvideResp(ProvideResp),
+    ContactBodiesReq(ContactBodiesReq),
+    ContactBodiesResp(ContactBodiesResp),
     // Sync
     SyncReq(SyncReq),
     SyncResp(SyncResp),
