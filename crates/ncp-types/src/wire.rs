@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::NcpResult;
 use crate::event::Event;
 use crate::id::{ChannelId, EventId, Id32, NodeId};
 
@@ -288,4 +289,51 @@ pub enum Wire {
     /// Application-level keepalive.
     AppPing(u64),
     AppPong(u64),
+}
+
+impl Wire {
+    /// The stable 16-bit message-type tag for this variant (frame header).
+    /// Values are assigned so request/response pairs are unambiguous.
+    pub fn type_tag(&self) -> u16 {
+        use Wire::*;
+        match self {
+            PingReq(_) => 1,
+            PingResp(_) => 2,
+            FindNodeReq(_) => 3,
+            FindNodeResp(_) => 4,
+            FindValueReq(_) => 5,
+            FindValueResp(_) => 6,
+            StoreReq(_) => 7,
+            StoreResp(_) => 8,
+            ProvideReq(_) => 9,
+            ProvideResp(_) => 10,
+            ContactBodiesReq(_) => 11,
+            ContactBodiesResp(_) => 12,
+            SyncReq(_) => 13,
+            SyncResp(_) => 14,
+            GetDataReq(_) => 15,
+            GetDataResp(_) => 16,
+            MerkleSyncReq(_) => 17,
+            MerkleSyncResp(_) => 18,
+            Hello(_) => 20,
+            RelayMsg(_) => 21,
+            RelayAck(_) => 22,
+            Subscribe(_) => 23,
+            AppPing(_) => 24,
+            AppPong(_) => 25,
+        }
+    }
+
+    /// Reconstruct a `Wire` from a `(tag, cbor_payload)` pair.
+    pub fn from_tag(tag: u16, payload: Vec<u8>) -> NcpResult<Wire> {
+        use crate::canonical::from_cbor;
+        let v = from_cbor(&payload)?;
+        Ok(v)
+    }
+
+    /// CBOR-encode the payload (used as the frame body).
+    pub fn encode_payload(&self) -> NcpResult<Vec<u8>> {
+        use crate::canonical::to_cbor;
+        to_cbor(self)
+    }
 }
