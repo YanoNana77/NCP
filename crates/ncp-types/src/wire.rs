@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::NcpResult;
+use crate::error::{NcpError, NcpResult};
 use crate::event::Event;
 use crate::id::{ChannelId, EventId, Id32, NodeId};
 
