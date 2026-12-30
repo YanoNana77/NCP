@@ -168,6 +168,23 @@ pub async fn run_node(
     let mut transport = UdpTransport::bind(bind, core.clone()).await?;
     let local = transport.local_addr();
     tracing::info!(target: "ncp", "udp bound on {local}");
+
+    // Startup: initiate a HELLO handshake to each bootstrap peer.
+    {
+        let targets = core.lock().unwrap().bootstrap_targets();
+        for t in targets {
+            let hello = {
+                let mut c = core.lock().unwrap();
+                c.hello_to(t)
+            };
+            if let Err(e) = transport.send(t, &hello.wire).await {
+                tracing::warn!(target: "ncp", bootstrap = %t, "hello send failed: {e}");
+            } else {
+                tracing::info!(target: "ncp", bootstrap = %t, "sent initial HELLO");
+            }
+        }
+    }
+
     loop {
         tokio::select! {
             _ = shutdown.notified() => {
@@ -262,5 +279,46 @@ mod tests {
         assert!(a_core.session(&addr_b).unwrap().is_synced());
         let b_core = b.lock().unwrap();
         assert!(b_core.session(&addr_a).unwrap().is_synced());
+    }
+
+    /// A full two-node handshake over real UDP sockets. Exercises the
+    /// bootstrap → HELLO → mutual handshake path end to end.
+    #[tokio::test]
+    async fn bootstrap_handshake_end_to_end() {
+        use std::sync::Arc;
+        let a = core(0);
+        let b = core(0);
+
+        // Two real sockets, one per node.
+        let mut ta = UdpTransport::bind("127.0.0.1:0".parse().unwrap(), a.clone())
+            .await
+            .unwrap();
+        let addr_a = ta.local_addr();
+        let mut tb = UdpTransport::bind("127.0.0.1:0".parse().unwrap(), b.clone())
+            .await
+            .unwrap();
+        let addr_b = tb.local_addr();
+
+        // B initiates a HELLO to A (over the wire).
+        let hello = { b.lock().unwrap().hello_to(addr_a) };
+        tb.send(addr_a, &hello.wire).await.unwrap();
+
+        // A receives B's HELLO, replies with its own HELLO (to addr_b).
+        ta.tick().await.unwrap();
+
+        // B receives A's reply and completes the handshake.
+        tb.tick().await.unwrap();
+
+        // Both should be synced.
+        let a_core = a.lock().unwrap();
+        assert!(
+            a_core.session(&addr_b).unwrap().is_synced(),
+            "A did not complete handshake"
+        );
+        let b_core = b.lock().unwrap();
+        assert!(
+            b_core.session(&addr_a).unwrap().is_synced(),
+            "B did not complete handshake"
+        );
     }
 }
