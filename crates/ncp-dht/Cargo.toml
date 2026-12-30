@@ -1,0 +1,19 @@
+[package]
+name = "ncp-dht"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Kademlia DHT: k-buckets, lookups, storage and NodeId PoW."
+
+[dependencies]
+ncp-types.workspace = true
+ncp-crypto.workspace = true
+ncp-store.workspace = true
+tokio.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+serde.workspace = true
+sha2.workspace = true

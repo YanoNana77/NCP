@@ -1,0 +1,19 @@
+[package]
+name = "ncp-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Transport: UDP primary + TCP fallback, framing, Noise-style handshake, keepalive."
+
+[dependencies]
+ncp-types.workspace = true
+ncp-crypto.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+sha2.workspace = true

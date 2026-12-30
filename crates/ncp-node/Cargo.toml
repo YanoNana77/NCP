@@ -1,0 +1,27 @@
+[package]
+name = "ncp-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Node orchestration: wires together identity, store, DHT, transport, sync, relay."
+
+[dependencies]
+ncp-types.workspace = true
+ncp-crypto.workspace = true
+ncp-store.workspace = true
+ncp-dht.workspace = true
+ncp-transport.workspace = true
+ncp-sync.workspace = true
+ncp-relay.workspace = true
+tokio.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+chrono.workspace = true
+hex.workspace = true

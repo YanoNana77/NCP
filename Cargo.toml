@@ -1,0 +1,91 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ncp-types",
+    "crates/ncp-crypto",
+    "crates/ncp-store",
+    "crates/ncp-dht",
+    "crates/ncp-transport",
+    "crates/ncp-sync",
+    "crates/ncp-relay",
+    "crates/ncp-node",
+    "bins/ncpd",
+    "bins/ncp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["NekoChannelProject"]
+description = "Decentralized, keyless (key = identity) channel chat over a Kademlia DHT with end-to-end encryption."
+repository = "https://example.invalid/NekoChannelProject"
+
+[workspace.dependencies]
+# --- serialization ---
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+ciborium = "0.2.2"
+bincode = "1.3.3"
+hex = "0.4.3"
+base64 = "0.22.1"
+indexmap = { version = "2.15.0", features = ["serde"] }
+
+# --- crypto ---
+ed25519-dalek = { version = "2.2.0", features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+curve25519-dalek = "4.1.4"
+chacha20poly1305 = { version = "0.10.1", features = ["stream"] }
+aead = { version = "0.5.2", features = ["alloc"] }
+hkdf = "0.12.4"
+hmac = "0.12.1"
+sha2 = "0.10.9"
+sha3 = "0.10.9"
+rand = "0.8.8"
+rand_core = "0.6.4"
+bip39 = "2.2.2"
+bech32 = "0.11.1"
+zeroize = { version = "1.9.2", features = ["zeroize_derive"] }
+
+# --- storage ---
+rusqlite = { version = "0.31.0", features = ["bundled"] }
+
+# --- async / net ---
+tokio = { version = "1.55.1", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["codec"] }
+futures = "0.3.34"
+socket2 = { version = "0.5.10", features = ["all"] }
+bytes = "1.12.2"
+
+# --- cli / logging / misc ---
+clap = { version = "4.6.10", features = ["derive"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+tracing-log = "0.2.0"
+log = "0.4.35"
+anyhow = "1.0.105"
+thiserror = "1.0.69"
+parking_lot = "0.12.5"
+once_cell = "1.21.4"
+chrono = { version = "0.4.46", features = ["serde"] }
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
+
+# --- internal crates ---
+ncp-types = { path = "crates/ncp-types" }
+ncp-crypto = { path = "crates/ncp-crypto" }
+ncp-store = { path = "crates/ncp-store" }
+ncp-dht = { path = "crates/ncp-dht" }
+ncp-transport = { path = "crates/ncp-transport" }
+ncp-sync = { path = "crates/ncp-sync" }
+ncp-relay = { path = "crates/ncp-relay" }
+ncp-node = { path = "crates/ncp-node" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[profile.dev]
+# Faster incremental builds on a small machine.
+opt-level = 1
