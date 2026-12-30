@@ -8,6 +8,7 @@
 
 pub mod kbucket;
 pub mod lookup;
+pub mod node;
 pub mod pow;
 pub mod store;
 pub mod subnet;
