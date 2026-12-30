@@ -8,6 +8,7 @@ description = "Transport: UDP primary + TCP fallback, framing, Noise-style hands
 [dependencies]
 ncp-types.workspace = true
 ncp-crypto.workspace = true
+serde.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true

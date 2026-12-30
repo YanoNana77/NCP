@@ -47,6 +47,12 @@ pub enum NcpError {
     #[error("transport error: {0}")]
     Transport(String),
 
+    #[error("stun error: {0}")]
+    Stun(String),
+
+    #[error("invalid hello: {0}")]
+    InvalidHello(String),
+
     #[error("dht error: {0}")]
     Dht(String),
 

@@ -16,4 +16,4 @@ pub use identity::{
     build_identity_from_entropy, ed25519_to_x25519, ephemeral_seal_public, ephemeral_seal_secret,
     generate_identity, identity_from_mnemonic, shared_secret, Identity,
 };
-pub use sign::{sign_event, verify_event, verify_event_with_identity};
+pub use sign::{sign_event, verify_event, verify_event_with_identity, verify_raw};

@@ -49,6 +49,23 @@ pub fn verify_event_with_identity(identity: &Identity, event: &Event) -> NcpResu
     verify_event(&identity.public_key(), event)
 }
 
+/// Verify a raw Ed25519 signature over arbitrary bytes by the 32-byte pubkey.
+///
+/// Used by handshake/HELLO verification where the counterparty presents only
+/// its public key (not a full [`Identity`]). `sig` is the 64-byte Ed25519
+/// signature.
+pub fn verify_raw(pubkey: &[u8], msg: &[u8], sig: &[u8; 64]) -> NcpResult<()> {
+    if pubkey.len() != 32 {
+        return Err(NcpError::InvalidEvent("pubkey must be 32 bytes".into()));
+    }
+    let pk: [u8; 32] = pubkey.try_into().unwrap();
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk)
+        .map_err(|e| NcpError::Crypto(e.to_string()))?;
+    let s = ed25519_dalek::Signature::from(*sig);
+    vk.verify_strict(msg, &s).map_err(|_| NcpError::SignatureInvalid)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
