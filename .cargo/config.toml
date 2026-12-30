@@ -1,0 +1,16 @@
+# Cargo configuration for NekoChannelProject
+# Registry downloads go through the local HTTP proxy when online.
+[http]
+proxy = "http://192.168.2.252:7897"
+
+# Use the sparse registry (faster, proxy-friendly).
+[registries.crates-io]
+protocol = "sparse"
+
+# Local build cache tuning for a small (2-core) machine.
+[build]
+# Keep it default (nproc) but our deps are mostly pre-cached.
+
+# Avoid the git index; sparse only.
+[net]
+git-fetch-with-cli = false

@@ -1,0 +1,18 @@
+[package]
+name = "ncp-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Channel sync: inventory/getdata, Merkle anti-entropy, watermark, DAG ordering."
+
+[dependencies]
+ncp-types.workspace = true
+ncp-store.workspace = true
+ncp-crypto.workspace = true
+tokio.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+indexmap.workspace = true
