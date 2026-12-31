@@ -1,4 +1,4 @@
-# NekoChannelProject 0.1.0 — x86_64 Linux
+# NekoChannelProject (Nちゃんねる)
 
 Keyless, decentralized channel chat over a Kademlia DHT with end-to-end encryption.
 Your private key *is* your identity — no accounts, no servers.
