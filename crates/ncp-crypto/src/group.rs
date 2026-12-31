@@ -64,6 +64,12 @@ impl SymKeyState {
     pub fn open(&self, blob: &SymmetricBlob) -> NcpResult<Vec<u8>> {
         open_symmetric(&self.key, blob)
     }
+
+    /// The raw 32-byte epoch key (for out-of-band use such as history decryption
+    /// or sharing the channel key to a new device).
+    pub fn key(&self) -> [u8; 32] {
+        self.key
+    }
 }
 
 /// Low-level AEAD seal with an explicit direction + counter (avoids nonce

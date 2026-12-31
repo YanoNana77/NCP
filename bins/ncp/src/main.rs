@@ -13,12 +13,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod chat;
+
 use anyhow::{anyhow, Context, Result};
 use ncp_crypto::addr::{decode_npub, encode_npub};
 use ncp_crypto::{identity_from_mnemonic, generate_identity, Identity};
 use ncp_node::{NodeConfig, NodeCore, UdpTransport};
 use ncp_store::Store;
-use ncp_types::id::Id32;
+use ncp_types::id::{ChannelId, Id32};
 
 fn banner() {
     println!("NekoChannelProject · keyless decentralized channel chat");
@@ -147,6 +149,64 @@ async fn main() -> Result<()> {
             }
             run_node_foreground(listen, mnemonic, channels).await?;
         }
+        "chat" => {
+            banner();
+            let mut listen: SocketAddr = "0.0.0.0:5000".parse().unwrap();
+            let mut mnemonic: Option<String> = None;
+            let mut db_path: Option<String> = None;
+            let mut bootstrap: Vec<SocketAddr> = Vec::new();
+            let mut served: Vec<ChannelId> = Vec::new();
+            let mut i = 1; // skip the "chat" subcommand
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--listen" => {
+                        i += 1;
+                        listen = args.get(i).cloned().unwrap_or_default().parse()?;
+                    }
+                    "--mnemonic" => {
+                        i += 1;
+                        mnemonic = Some(args.get(i).cloned().ok_or_else(|| anyhow!("--mnemonic needs words"))?);
+                    }
+                    "--db" => {
+                        i += 1;
+                        db_path = Some(args.get(i).cloned().ok_or_else(|| anyhow!("--db needs a path"))?);
+                    }
+                    "--bootstrap" => {
+                        i += 1;
+                        if let Some(list) = args.get(i) {
+                            for a in list.split(',') {
+                                if let Ok(addr) = a.trim().parse() {
+                                    bootstrap.push(addr);
+                                }
+                            }
+                        }
+                    }
+                    "--channels" => {
+                        i += 1;
+                        for c in args.get(i).cloned().unwrap_or_default().split(',') {
+                            // Accept a hex channel id or a human name (hashed like `join`).
+                            let name = c.trim();
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let ch = ChannelId::from_hex(name)
+                                .unwrap_or_else(|_| ChannelId::sha256(name.as_bytes()));
+                            served.push(ch);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            chat::run_chat(
+                listen,
+                mnemonic,
+                bootstrap,
+                db_path.map(std::path::PathBuf::from),
+                served,
+            )
+            .await?;
+        }
         "ping" => {
             banner();
             // args[0] is the subcommand ("ping"); the target is the next token.
@@ -179,7 +239,8 @@ async fn main() -> Result<()> {
             banner();
             println!(
                 "\nCommands:\n  gen     generate a new identity\n  info    show derived keys\n  \
-                 addr    encode/decode an address\n  run     start a node\n  ping    ping a peer"
+                 addr    encode/decode an address\n  run     start a node\n  chat    start an interactive chat session\n  \
+                 ping    ping a peer"
             );
         }
         other => {

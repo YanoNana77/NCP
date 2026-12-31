@@ -38,6 +38,9 @@ pub enum NcpError {
     #[error("invalid event: {0}")]
     InvalidEvent(String),
 
+    #[error("duplicate message (replay or already seen)")]
+    DuplicateMessage,
+
     #[error("expired event (created_at={created_at}, now={now}, ttl={ttl})")]
     Expired { created_at: i64, now: i64, ttl: u32 },
 

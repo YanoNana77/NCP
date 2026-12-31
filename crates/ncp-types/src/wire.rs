@@ -244,12 +244,18 @@ pub struct RelayMsg {
 pub struct RelayAck {
     pub ok: bool,
     pub reason: String,
+    /// The message this ack refers to (so the sender can advance delivery
+    /// status). Empty/None acks are used for non-message pings.
+    pub event: Option<EventId>,
 }
 
-/// Subscription registration: recipient tells a relay which channels to accept.
+/// Subscription registration: recipient tells a relay/peer which channels to
+/// accept messages for. `pubkey` is the subscriber's Ed25519 public key (bound
+/// to `recipient` = SHA256(pubkey) by the signature).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subscribe {
     pub recipient: Id32,
+    pub pubkey: Vec<u8>,
     pub channels: Vec<ChannelId>,
     pub sig: Vec<u8>,
 }

@@ -3,7 +3,7 @@
 use rusqlite::params;
 
 use ncp_types::error::NcpResult;
-use ncp_types::event::Event;
+use ncp_types::event::{Event, Tag};
 use ncp_types::id::{ChannelId, EventId, Id32};
 
 use super::db::{re, Store, Txn};
@@ -24,12 +24,13 @@ pub fn insert_event(store: &Store, event: &Event) -> NcpResult<bool> {
     let channel = event.channel.map(|c| c.to_vec());
     let pubkey = event.pubkey.clone();
     let sig = event.sig.clone();
+    let tags_blob = serde_json::to_vec(&event.tags).unwrap_or_default();
 
     let inserted = store.with_conn(|conn| {
         let n = conn.execute(
             "INSERT OR IGNORE INTO events
-               (id, channel, kind, created_at, pubkey, content, content_hash, content_len, sig, seen_at, expired_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+               (id, channel, kind, created_at, pubkey, content, content_hash, content_len, sig, tags, seen_at, expired_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![
                 id,
                 channel,
@@ -40,6 +41,7 @@ pub fn insert_event(store: &Store, event: &Event) -> NcpResult<bool> {
                 content_hash,
                 event.content.len() as i64,
                 sig,
+                tags_blob,
                 now,
                 expired_at,
             ],
@@ -78,10 +80,11 @@ pub fn insert_events(store: &Store, events: &[Event]) -> NcpResult<usize> {
             };
             let content_hash = Id32::sha256(&event.content).to_vec();
             let channel = event.channel.map(|c| c.to_vec());
+            let tags_blob = serde_json::to_vec(&event.tags).unwrap_or_default();
             let n = conn.execute(
                 "INSERT OR IGNORE INTO events
-                   (id, channel, kind, created_at, pubkey, content, content_hash, content_len, sig, seen_at, expired_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                   (id, channel, kind, created_at, pubkey, content, content_hash, content_len, sig, tags, seen_at, expired_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![
                     event.id.to_vec(),
                     channel,
@@ -92,6 +95,7 @@ pub fn insert_events(store: &Store, events: &[Event]) -> NcpResult<usize> {
                     content_hash,
                     event.content.len() as i64,
                     event.sig.clone(),
+                    tags_blob,
                     now,
                     expired_at,
                 ],
@@ -116,7 +120,7 @@ pub fn insert_events(store: &Store, events: &[Event]) -> NcpResult<usize> {
 pub fn get_event(store: &Store, id: &EventId) -> NcpResult<Option<Event>> {
     store.with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT id, channel, kind, created_at, pubkey, content, content_hash, content_len, sig, seen_at, expired_at
+            "SELECT id, channel, kind, created_at, pubkey, content, content_hash, content_len, sig, tags, seen_at, expired_at
              FROM events WHERE id = ?1",
         )?;
         let mut rows = stmt.query(params![id.to_vec()])?;
@@ -150,8 +154,15 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
     let content_hash: Vec<u8> = row.get(6)?;
     let content_len: i64 = row.get(7)?;
     let sig: Vec<u8> = row.get(8)?;
-    let seen_at: i64 = row.get(9)?;
-    let expired_at: Option<i64> = row.get(10)?;
+    let tags_blob: Option<Vec<u8>> = row.get(9)?;
+    let seen_at: i64 = row.get(10)?;
+    let expired_at: Option<i64> = row.get(11)?;
+
+    // Tags were added in schema v2; older rows have NULL → empty tag list.
+    let tags = tags_blob
+        .as_deref()
+        .and_then(|b| serde_json::from_slice::<Vec<Tag>>(b).ok())
+        .unwrap_or_default();
 
     let id = Id32::new(to_array32(&id_bytes));
     let channel = channel_bytes.map(|b| Id32::new(to_array32(&b)));
@@ -164,7 +175,7 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
         recv_at: seen_at,
         kind: kind as u16,
         channel,
-        tags: Vec::new(),
+        tags,
         content,
         sig,
     };

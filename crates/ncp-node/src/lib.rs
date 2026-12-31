@@ -13,10 +13,12 @@
 //! layers ([`sync`], [`relay`]) attach as tasks that reuse the core's sessions
 //! and store.
 
+pub mod chat;
 pub mod config;
 pub mod node;
 pub mod transport;
 
+pub use chat::{ChatReceipt, ChannelKeyState, SendResult};
 pub use config::NodeConfig;
 pub use node::{NodeCore, Outgoing, PeerSession};
 pub use transport::{run_node, UdpTransport};

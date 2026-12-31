@@ -185,11 +185,27 @@ pub async fn run_node(
         }
     }
 
+    // Background heartbeat: advance the clock, keepalive idle peers, retry
+    // handshakes to bootstrap peers, and reap dead sessions.
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
             _ = shutdown.notified() => {
                 tracing::info!(target: "ncp", "shutdown requested");
                 break;
+            }
+            _ = heartbeat.tick() => {
+                let outs = {
+                    let mut c = core.lock().unwrap();
+                    let outs = c.heartbeat();
+                    drop(c);
+                    outs
+                };
+                for o in outs {
+                    if let Err(e) = transport.send(o.addr, &o.wire).await {
+                        tracing::trace!(target: "ncp", addr = %o.addr, "heartbeat send failed: {e}");
+                    }
+                }
             }
             res = transport.tick() => {
                 if let Err(e) = res {

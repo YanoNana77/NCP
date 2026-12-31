@@ -24,7 +24,7 @@ pub struct Store {
 
 /// The current schema version. Bump when adding tables/columns; migrations are
 /// applied in [`Store::open`].
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 impl Store {
     /// Open (creating if needed) a store at `path`. Use `":memory:"` for an
@@ -69,11 +69,12 @@ impl Store {
                 |row| row.get(0),
             )
             .unwrap_or(0);
-        if version >= SCHEMA_VERSION {
-            return Ok(());
-        }
-        // All DDL in one transaction for atomicity.
-        conn.execute_batch(
+        // Create base tables only on a fresh database (version 0). Existing
+        // databases are brought forward by the idempotent per-version migrations
+        // below, so an upgrade never re-runs the full DDL.
+        if version == 0 {
+            // All DDL in one transaction for atomicity.
+            conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS events (
                 id            BLOB NOT NULL PRIMARY KEY,
@@ -85,6 +86,7 @@ impl Store {
                 content_hash  BLOB NOT NULL,
                 content_len   INTEGER NOT NULL,
                 sig           BLOB NOT NULL,
+                tags          BLOB,
                 seen_at       INTEGER NOT NULL,
                 expired_at    INTEGER
             );
@@ -141,7 +143,18 @@ impl Store {
                 value INTEGER NOT NULL
             );
             ",
-        ).map_err(re)?;
+            )
+            .map_err(re)?;
+        }
+        // --- idempotent migrations for existing databases -------------------
+        // v2: add the `tags` column to events. Event tags were previously not
+        // persisted, which broke content-addressing (id/signature) for any
+        // tagged event (every chat message carries an `exp` tag).
+        if !Store::has_column(&conn, "events", "tags") {
+            conn.execute("ALTER TABLE events ADD COLUMN tags BLOB", [])
+                .map_err(re)?;
+        }
+        // Record the schema version (also on a freshly-created DB).
         conn.execute(
             "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', ?1)",
             [SCHEMA_VERSION],
@@ -150,6 +163,24 @@ impl Store {
         let sql = format!("PRAGMA user_version = {SCHEMA_VERSION}");
         conn.execute(&sql, []).map_err(re)?;
         Ok(())
+    }
+
+    /// Whether a table has a column of the given name (used by migrations).
+    fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(re)
+            .unwrap_or_else(|_| panic!("PRAGMA table_info({table})"));
+        let mut rows = stmt.query([]).map_err(re).unwrap_or_else(|_| {
+            panic!("query table_info({table})")
+        });
+        while let Ok(Some(c)) = rows.next().map_err(re) {
+            let name: String = c.get(1).unwrap_or_default();
+            if name == column {
+                return true;
+            }
+        }
+        false
     }
 
     /// Current unix time in seconds.

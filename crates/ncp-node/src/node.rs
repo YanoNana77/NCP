@@ -10,17 +10,20 @@
 //! cores talking through an in-memory router, then reuse the identical code path
 //! under a real tokio socket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ncp_dht::node::DhtNode;
 use ncp_dht::KademliaConfig;
+use ncp_relay::{DeliveryStatus, DeliveryTracker};
 use ncp_store::Store;
-use ncp_types::id::{ChannelId, NodeId};
+use ncp_types::id::{ChannelId, EventId, NodeId};
 use ncp_types::wire::{Endpoint, Wire};
 use ncp_transport::hello::{build_hello, verify_hello};
 
+use crate::chat::{self, ChatReceipt, ChannelKeyState};
 use crate::config::NodeConfig;
 
 /// A message the core wants to send to a specific peer.
@@ -102,6 +105,20 @@ pub struct NodeCore {
     sessions: HashMap<SocketAddr, PeerSession>,
     by_id: HashMap<NodeId, SocketAddr>,
     served_channels: Vec<ChannelId>,
+    /// Channels this node has joined (subscribed) for receiving messages.
+    subscribed: HashSet<ChannelId>,
+    /// Private-channel symmetric keys this node holds (channel id → key state).
+    channel_keys: HashMap<ChannelId, ChannelKeyState>,
+    /// Event ids already processed (dedup + flood control). Bounded.
+    seen: HashSet<EventId>,
+    /// Last time we (re)sent a handshake HELLO to a bootstrap peer (for retry
+    /// throttling). Bounded by the bootstrap list.
+    hello_sent_at: HashMap<SocketAddr, i64>,
+    /// Delivery-status tracker for messages this node has sent.
+    delivery: DeliveryTracker,
+    /// Outbox of surfaced messages (own sends + inbound) for the UI/daemon.
+    outbox_tx: mpsc::Sender<ChatReceipt>,
+    outbox_rx: mpsc::Receiver<ChatReceipt>,
     bootstrap: Vec<SocketAddr>,
     now: i64,
 }
@@ -129,6 +146,7 @@ impl NodeCore {
         };
         let kcfg = KademliaConfig::default();
         let dht = DhtNode::new(self_id, vec![self_endpoint], kcfg);
+        let (outbox_tx, outbox_rx) = mpsc::channel();
         NodeCore {
             identity,
             self_id,
@@ -139,6 +157,13 @@ impl NodeCore {
             sessions: HashMap::new(),
             by_id: HashMap::new(),
             served_channels,
+            subscribed: HashSet::new(),
+            channel_keys: HashMap::new(),
+            seen: HashSet::new(),
+            hello_sent_at: HashMap::new(),
+            delivery: DeliveryTracker::new(),
+            outbox_tx,
+            outbox_rx,
             bootstrap: Vec::new(),
             now: now_secs(),
         }
@@ -204,6 +229,284 @@ impl NodeCore {
         self.sessions.values().filter(|s| s.is_synced()).cloned().collect()
     }
 
+    // ---- chat: membership --------------------------------------------------
+
+    /// Join a channel: subscribe for reception and, for a private channel,
+    /// import the symmetric key so inbound messages can be decrypted.
+    pub fn join_channel(&mut self, channel: ChannelId, key: Option<[u8; 32]>) {
+        self.subscribed.insert(channel);
+        if let Some(k) = key {
+            self.channel_keys.insert(channel, ChannelKeyState::new(k));
+        }
+    }
+
+    /// Leave a channel (stop subscribing; drop any held key).
+    pub fn leave_channel(&mut self, channel: ChannelId) {
+        self.subscribed.remove(&channel);
+        self.channel_keys.remove(&channel);
+    }
+
+    /// Import a private channel's symmetric key without changing membership.
+    pub fn import_channel_key(&mut self, channel: ChannelId, key: [u8; 32]) {
+        self.channel_keys.insert(channel, ChannelKeyState::new(key));
+    }
+
+    /// The channels this node has joined.
+    pub fn subscribed_channels(&self) -> Vec<ChannelId> {
+        let mut v: Vec<ChannelId> = self.subscribed.iter().copied().collect();
+        v.extend(self.served_channels.iter().copied());
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// Whether this node holds a symmetric key for `channel` (private channel).
+    pub fn imported(&self, channel: ChannelId) -> bool {
+        self.channel_keys.contains_key(&channel)
+    }
+
+    /// The node's identity (for history decryption in higher layers).
+    pub fn identity_for_history(&self) -> &ncp_crypto::Identity {
+        &self.identity
+    }
+
+    /// The held private-channel key states (channel id → state).
+    pub fn channel_key_states(&self) -> &HashMap<ChannelId, ChannelKeyState> {
+        &self.channel_keys
+    }
+
+    /// Whether this node can receive on `channel` (serves or has joined it).
+    fn serves_or_subscribed(&self, channel: ChannelId) -> bool {
+        self.served_channels.contains(&channel) || self.subscribed.contains(&channel)
+    }
+
+    /// Non-blocking drain of the message outbox (own sends + inbound).
+    pub fn drain_outbox(&self) -> Vec<ChatReceipt> {
+        let mut out = Vec::new();
+        while let Ok(r) = self.outbox_rx.try_recv() {
+            out.push(r);
+        }
+        out
+    }
+
+    /// Record that a sent message reached at least one peer (delivery → Relayed).
+    pub fn mark_relayed(&mut self, event_id: EventId) {
+        self.delivery.update(event_id, DeliveryStatus::Relayed);
+    }
+
+    // ---- chat: send --------------------------------------------------------
+
+    /// Send a plaintext message on a channel (broadcast). Encrypts with the
+    /// channel key if we hold one (private) or sends cleartext (public), signs a
+    /// content-addressed event, stores a local copy, and returns the wire
+    /// envelopes to hand to synced peers that serve the channel.
+    pub fn send_channel_message(
+        &mut self,
+        channel: ChannelId,
+        plaintext: &str,
+    ) -> ncp_types::error::NcpResult<crate::chat::SendResult> {
+        // 1. Encrypt.
+        let (content, enc_scheme) = {
+            let key = self.channel_keys.get_mut(&channel);
+            let scheme = if key.is_some() { chat::enc::GROUP } else { "" };
+            let c = chat::encrypt_channel(key, plaintext.as_bytes())?;
+            (c, scheme)
+        };
+        // 2. Build + sign the event.
+        let event = chat::build_channel_message(
+            &self.identity,
+            channel,
+            content,
+            chat::DEFAULT_MSG_TTL_SECS,
+            enc_scheme,
+        )?;
+        let event_id = event.id;
+        // 3. Store locally (dedup + history).
+        let _ = chat::store_event(&self.store, &event);
+        // 4. Delivery status: Sent.
+        self.delivery.update(event_id, DeliveryStatus::Sent);
+        // 5. Targets: synced peers that serve the channel.
+        let targets: Vec<SocketAddr> = self
+            .sessions
+            .values()
+            .filter(|s| s.is_synced() && s.channels.contains(&channel))
+            .map(|s| s.addr)
+            .collect();
+        let sender_fp = *self.self_id.as_bytes();
+        let outgoings = chat::relay_envelopes(channel, event.clone(), sender_fp, targets.clone());
+        // 6. Surface our own send.
+        let receipt = ChatReceipt {
+            channel,
+            author_pk: self.self_pubkey,
+            author_is_self: true,
+            plaintext: plaintext.to_string(),
+            created_at: event.created_at,
+            event_id,
+            private: !enc_scheme.is_empty(),
+            delivery: DeliveryStatus::Sent,
+        };
+        let _ = self.outbox_tx.send(receipt);
+        Ok(crate::chat::SendResult {
+            event_id,
+            channel,
+            text: plaintext.to_string(),
+            delivered_to: targets.len(),
+            outgoings,
+        })
+    }
+
+    /// Send a direct (1:1) message to `recipient_xpub` (the recipient's X25519
+    /// sealing public key). HPKE-seals the text so only the recipient can read,
+    /// signs it, stores a local copy, and hands `RelayMsg` envelopes to the
+    /// given target addresses (the recipient's node, or relays toward it).
+    pub fn send_direct_message(
+        &mut self,
+        recipient_xpub: [u8; 32],
+        plaintext: &str,
+        targets: Vec<SocketAddr>,
+    ) -> ncp_types::error::NcpResult<crate::chat::SendResult> {
+        // 1. HPKE-seal to the recipient.
+        let content = chat::encrypt_direct(&recipient_xpub, plaintext.as_bytes())?;
+        // 2. Build + sign the DM event.
+        let event = chat::build_direct_message(
+            &self.identity,
+            recipient_xpub,
+            content,
+            chat::DEFAULT_MSG_TTL_SECS,
+        )?;
+        let event_id = event.id;
+        // 3. Store locally under the shared conversation channel.
+        let _ = chat::store_event(&self.store, &event);
+        // 4. Delivery status: Sent.
+        self.delivery.update(event_id, DeliveryStatus::Sent);
+        // 5. Relay toward the recipient.
+        let recipient_fp = *ncp_types::id::Id32::sha256(&recipient_xpub).as_bytes();
+        let conv = chat::dm_channel(self.self_pubkey, recipient_xpub);
+        let outgoings = chat::relay_envelopes(conv, event.clone(), recipient_fp, targets.clone());
+        // 6. Surface our own send.
+        let receipt = ChatReceipt {
+            channel: conv,
+            author_pk: self.self_pubkey,
+            author_is_self: true,
+            plaintext: plaintext.to_string(),
+            created_at: event.created_at,
+            event_id,
+            private: true,
+            delivery: DeliveryStatus::Sent,
+        };
+        let _ = self.outbox_tx.send(receipt);
+        Ok(crate::chat::SendResult {
+            event_id,
+            channel: conv,
+            text: plaintext.to_string(),
+            delivered_to: targets.len(),
+            outgoings,
+        })
+    }
+
+    // ---- chat: receive -----------------------------------------------------
+
+    /// Handle an inbound `RelayMsg`: accept if it is addressed to us (direct) or
+    /// we serve/subscribe its channel (broadcast); verify, dedup, store, decrypt
+    /// and surface it; then (for broadcasts) bounded re-flood to other peers.
+    fn on_relay_msg(&mut self, src: SocketAddr, r: ncp_types::wire::RelayMsg) -> Vec<Outgoing> {
+        let event = r.event;
+        let channel = r.channel;
+        let recipient = r.recipient;
+        // Decide whether this message is for us.
+        let is_dm = matches!(event.tag("enc").and_then(|t| t.value()), Some(s) if s == chat::enc::HPKE);
+        let for_us = if is_dm {
+            recipient == self.self_seal_fp()
+        } else {
+            self.serves_or_subscribed(channel)
+        };
+        if !for_us {
+            return vec![];
+        }
+        // Dedup by event id (bounds `seen`).
+        if !self.note_seen(event.id) {
+            return vec![]; // already processed → also stops floods looping
+        }
+        // Signature must verify.
+        if ncp_crypto::verify_event(&event.pubkey, &event).is_err() {
+            return vec![];
+        }
+        // Persist.
+        let _ = chat::store_event(&self.store, &event);
+        // Decrypt + surface.
+        if let Ok(Some(receipt)) =
+            chat::receipt_from_event(&self.identity, &self.channel_keys, &event, false)
+        {
+            let _ = self.outbox_tx.send(receipt);
+        }
+        // Broadcasts re-flood to other serving peers (bounded by dedup above).
+        if !is_dm {
+            let sender_fp = *recipient.as_bytes();
+            let fwd: Vec<SocketAddr> = self
+                .sessions
+                .values()
+                .filter(|s| {
+                    s.is_synced() && s.addr != src && s.channels.contains(&channel)
+                })
+                .map(|s| s.addr)
+                .collect();
+            if !fwd.is_empty() {
+                let env = chat::relay_envelopes(channel, event.clone(), sender_fp, fwd);
+                return env;
+            }
+        }
+        vec![]
+    }
+
+    /// Handle a `Subscribe`: verify the recipient↔pubkey binding, then record the
+    /// subscription so we will forward/accept messages for those channels.
+    fn on_subscribe(&mut self, s: ncp_types::wire::Subscribe) -> Vec<Outgoing> {
+        // recipient must be SHA256(pubkey).
+        let expected = ncp_types::id::Id32::sha256(&s.pubkey);
+        if expected != s.recipient || s.pubkey.len() != 32 {
+            return vec![]; // forged subscription
+        }
+        // Verify the signature over the subscription material.
+        if verify_subscribe(&s).is_err() {
+            return vec![];
+        }
+        for ch in &s.channels {
+            self.subscribed.insert(*ch);
+        }
+        vec![]
+    }
+
+    /// Handle a `RelayAck`: advance delivery status of the acked message.
+    fn on_relay_ack(&mut self, a: ncp_types::wire::RelayAck) -> Vec<Outgoing> {
+        if a.ok {
+            if let Some(id) = a.event {
+                self.delivery.update(id, DeliveryStatus::Relayed);
+            }
+        }
+        vec![]
+    }
+
+    /// Our DM fingerprint = SHA256(our X25519 sealing pubkey).
+    fn self_seal_fp(&self) -> ncp_types::id::Id32 {
+        ncp_types::id::Id32::sha256(&self.identity.sealing_public())
+    }
+
+    /// Record an event id in the dedup set (bounded). Returns `false` if seen.
+    fn note_seen(&mut self, id: EventId) -> bool {
+        if self.seen.contains(&id) {
+            return false;
+        }
+        if self.seen.len() >= chat::MAX_SEEN {
+            // Drop an arbitrary entry to bound memory (HashMap iteration order is
+            // not meaningful, so this is a rough LRU-ish eviction).
+            if let Some(old) = self.seen.iter().next().copied() {
+                self.seen.remove(&old);
+            }
+        }
+        self.seen.insert(id);
+        true
+    }
+
     /// Advance the node's clock (for deterministic tests) and run periodic work.
     pub fn set_time(&mut self, now: i64) {
         self.now = now;
@@ -227,6 +530,19 @@ impl NodeCore {
                 self.touch(src, now);
                 let _ = n;
                 vec![]
+            }
+            // Chat: inbound message / subscription / delivery ack.
+            Wire::RelayMsg(r) => {
+                self.touch(src, now);
+                self.on_relay_msg(src, r)
+            }
+            Wire::Subscribe(s) => {
+                self.touch(src, now);
+                self.on_subscribe(s)
+            }
+            Wire::RelayAck(a) => {
+                self.touch(src, now);
+                self.on_relay_ack(a)
             }
             // All DHT RPCs are handled by the routing table.
             w @ (Wire::PingReq(_)
@@ -295,6 +611,46 @@ impl NodeCore {
                 });
             }
         }
+        out
+    }
+
+    /// Advance the node clock to real time and run all periodic background work:
+    /// keepalive pings to idle synced peers, **handshake retries** to bootstrap
+    /// peers that have not answered yet, and reaping of dead sessions.
+    ///
+    /// This is the production heartbeat (driven by the transport runner's
+    /// ticker). Unlike [`keepalives`] it moves the clock forward, which is what
+    /// makes keepalive/timeout/retry accounting actually progress in a real run
+    /// (tests instead pin the clock with `set_time`).
+    pub fn heartbeat(&mut self) -> Vec<Outgoing> {
+        let now = now_secs();
+        self.set_time(now);
+        let mut out = self.keepalives();
+        // Retry the handshake to any bootstrap peer not yet synced, throttled so
+        // we do not flood a down host. Once they answer our HELLO they flip to
+        // synced and we stop retrying.
+        const HANDSHAKE_RETRY_GAP_SECS: i64 = 2;
+        let boot: Vec<SocketAddr> = self.bootstrap.clone();
+        for t in boot {
+            let synced = self
+                .sessions
+                .get(&t)
+                .map(|s| s.handshake_done)
+                .unwrap_or(false);
+            if synced {
+                self.hello_sent_at.insert(t, now);
+                continue;
+            }
+            if let Some(last) = self.hello_sent_at.get(&t) {
+                if now - last < HANDSHAKE_RETRY_GAP_SECS {
+                    continue;
+                }
+            }
+            let hello = self.hello_to(t);
+            self.hello_sent_at.insert(t, now);
+            out.push(hello);
+        }
+        self.reap();
         out
     }
 
@@ -393,6 +749,39 @@ fn format_ip(ip: &std::net::IpAddr) -> String {
     }
 }
 
+/// Verify a `Subscribe`'s signature: it must be an Ed25519 signature by `pubkey`
+/// over the canonical encoding of (recipient, pubkey, channels).
+fn verify_subscribe(s: &ncp_types::wire::Subscribe) -> ncp_types::error::NcpResult<()> {
+    use ncp_types::canonical::to_cbor;
+    use serde::Serialize;
+    #[derive(Serialize)]
+    struct SubMat<'a> {
+        recipient: &'a ncp_types::id::Id32,
+        pubkey: &'a [u8],
+        channels: &'a [ncp_types::id::ChannelId],
+    }
+    let material = to_cbor(&SubMat {
+        recipient: &s.recipient,
+        pubkey: &s.pubkey,
+        channels: &s.channels,
+    })?;
+    let sig: [u8; 64] = s
+        .sig
+        .as_slice()
+        .try_into()
+        .map_err(|_| ncp_types::error::NcpError::SignatureInvalid)?;
+    ncp_crypto::verify_raw(&s.pubkey, &material, &sig)
+}
+
+#[cfg(test)]
+mod send_checks {
+    fn _assert_send<T: Send>() {}
+    #[test]
+    fn node_core_is_send() {
+        _assert_send::<crate::node::NodeCore>();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,6 +811,155 @@ mod tests {
         let src = a.listen();
         let target = if b.listen() == out.addr { b } else { a };
         target.on_frame(src, out.wire)
+    }
+
+    /// Build a core with a known identity serving an explicit channel set.
+    fn core_id(p: u16, served: Vec<ChannelId>) -> (NodeCore, ncp_crypto::Identity) {
+        let gi = generate_identity().unwrap();
+        let id = gi.identity.clone();
+        let store = std::sync::Arc::new(Store::open_in_memory().unwrap());
+        (
+            NodeCore::new(id.clone(), addr(p), served, store, NodeConfig::default()),
+            id,
+        )
+    }
+
+    /// Complete a mutual HELLO handshake between two cores.
+    fn handshake(a: &mut NodeCore, b: &mut NodeCore) {
+        let h = a.hello_to(b.listen());
+        let r = deliver(a, b, h);
+        let _ = deliver(b, a, r[0].clone());
+    }
+
+    #[test]
+    fn heartbeat_drives_and_completes_bootstrap_handshake() {
+        let mut alice = core(6601);
+        let bob_addr = addr(6602);
+        alice.set_bootstrap(vec![bob_addr]);
+        // No reply received yet: heartbeat must (re)send our HELLO to Bob so a
+        // single lost startup packet does not strand the peer forever.
+        let outs = alice.heartbeat();
+        assert!(
+            outs.iter()
+                .any(|o| o.addr == bob_addr && matches!(o.wire, Wire::Hello(_))),
+            "heartbeat should drive the bootstrap handshake"
+        );
+        // Simulate Bob answering: deliver his HELLO to Alice.
+        let bob_hello = { core(6602).hello_to(alice.listen()) };
+        let _ = alice.on_frame(bob_addr, bob_hello.wire);
+        assert!(alice.session(&bob_addr).unwrap().is_synced());
+        // Once synced, heartbeat stops sending handshake HELLOs to Bob.
+        let outs2 = alice.heartbeat();
+        assert!(
+            !outs2
+                .iter()
+                .any(|o| o.addr == bob_addr && matches!(o.wire, Wire::Hello(_))),
+            "no handshake retry once the peer is synced"
+        );
+    }
+
+    #[test]
+    fn public_channel_message_end_to_end() {
+        let ch = Id32::sha256(b"pub-chan");
+        let (mut alice, _ai) = core_id(6001, vec![ch]);
+        let (mut bob, _bi) = core_id(6002, vec![ch]);
+        handshake(&mut alice, &mut bob);
+        // Alice posts a public (cleartext) channel message.
+        let res = alice.send_channel_message(ch, "hello bob").unwrap();
+        assert_eq!(res.delivered_to, 1);
+        // Deliver the RelayMsg to Bob.
+        for o in res.outgoings {
+            let _ = bob.on_frame(alice.listen(), o.wire);
+        }
+        // Bob received + decoded it (cleartext, not private).
+        let inbox = bob.drain_outbox();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].plaintext, "hello bob");
+        assert!(!inbox[0].private);
+        assert!(!inbox[0].author_is_self);
+        // Alice's own send is surfaced to her (author_is_self).
+        let a_out = alice.drain_outbox();
+        assert_eq!(a_out.len(), 1);
+        assert!(a_out[0].author_is_self);
+    }
+
+    #[test]
+    fn private_channel_message_decrypts_end_to_end() {
+        let ch = Id32::sha256(b"priv-chan");
+        let key = [7u8; 32];
+        let (mut alice, _ai) = core_id(6101, vec![ch]);
+        let (mut bob, _bi) = core_id(6102, vec![ch]);
+        alice.join_channel(ch, Some(key));
+        bob.join_channel(ch, Some(key));
+        handshake(&mut alice, &mut bob);
+        let res = alice.send_channel_message(ch, "secret channel msg").unwrap();
+        for o in res.outgoings {
+            let _ = bob.on_frame(alice.listen(), o.wire);
+        }
+        let inbox = bob.drain_outbox();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].plaintext, "secret channel msg");
+        assert!(inbox[0].private);
+    }
+
+    #[test]
+    fn inbound_message_is_deduplicated() {
+        let ch = Id32::sha256(b"dedup-chan");
+        let (mut alice, _ai) = core_id(6201, vec![ch]);
+        let (mut bob, _bi) = core_id(6202, vec![ch]);
+        handshake(&mut alice, &mut bob);
+        let res = alice.send_channel_message(ch, "once").unwrap();
+        // Deliver the same RelayMsg twice.
+        for o in res.outgoings.clone() {
+            let _ = bob.on_frame(alice.listen(), o.wire);
+        }
+        for o in res.outgoings {
+            let _ = bob.on_frame(alice.listen(), o.wire);
+        }
+        assert_eq!(bob.drain_outbox().len(), 1, "duplicate must be dropped");
+    }
+
+    #[test]
+    fn direct_message_only_recipient_can_read() {
+        let (mut alice, _ai) = core_id(6301, vec![]);
+        let (mut bob, bi) = core_id(6302, vec![]);
+        handshake(&mut alice, &mut bob);
+        // Alice seals a DM to Bob's X25519 sealing key and routes it to Bob.
+        let b_xpub = bi.sealing_public();
+        let res = alice
+            .send_direct_message(b_xpub, "only you can read", vec![bob.listen()])
+            .unwrap();
+        assert_eq!(res.delivered_to, 1);
+        for o in res.outgoings {
+            let _ = bob.on_frame(alice.listen(), o.wire);
+        }
+        let inbox = bob.drain_outbox();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].plaintext, "only you can read");
+        assert!(inbox[0].private);
+        // Alice's own DM is surfaced to her under the shared conversation id.
+        let a_out = alice.drain_outbox();
+        assert_eq!(a_out.len(), 1);
+        assert!(a_out[0].author_is_self);
+        assert!(a_out[0].private);
+    }
+
+    #[test]
+    fn direct_message_wrong_recipient_cannot_open() {
+        let (mut alice, _ai) = core_id(6401, vec![]);
+        let (mut bob, bi) = core_id(6402, vec![]);
+        let (mut carol, _ci) = core_id(6403, vec![]);
+        handshake(&mut alice, &mut bob);
+        // Alice sends a DM addressed to Bob's key, but routes it to Carol.
+        let b_xpub = bi.sealing_public();
+        let res = alice
+            .send_direct_message(b_xpub, "for bob", vec![carol.listen()])
+            .unwrap();
+        for o in res.outgoings {
+            let _ = carol.on_frame(alice.listen(), o.wire);
+        }
+        // Carol is not the recipient → she must not surface it.
+        assert_eq!(carol.drain_outbox().len(), 0);
     }
 
     #[test]
