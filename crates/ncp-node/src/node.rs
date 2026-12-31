@@ -11,7 +11,7 @@
 //! under a real tokio socket.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,7 +20,8 @@ use ncp_dht::KademliaConfig;
 use ncp_relay::{DeliveryStatus, DeliveryTracker};
 use ncp_store::Store;
 use ncp_types::id::{ChannelId, EventId, NodeId};
-use ncp_types::wire::{Endpoint, Wire};
+use ncp_types::wire::{Endpoint, FindNodeReq, Wire};
+use ncp_transport::endpoint::KIND_UDP;
 use ncp_transport::hello::{build_hello, verify_hello};
 
 use crate::chat::{self, ChatReceipt, ChannelKeyState};
@@ -114,6 +115,9 @@ pub struct NodeCore {
     /// Last time we (re)sent a handshake HELLO to a bootstrap peer (for retry
     /// throttling). Bounded by the bootstrap list.
     hello_sent_at: HashMap<SocketAddr, i64>,
+    /// Last time we asked a synced peer for its routing table (contact gossip,
+    /// for mesh discovery). Bounded by the number of synced peers.
+    contact_queried_at: HashMap<SocketAddr, i64>,
     /// Delivery-status tracker for messages this node has sent.
     delivery: DeliveryTracker,
     /// Outbox of surfaced messages (own sends + inbound) for the UI/daemon.
@@ -135,8 +139,12 @@ impl NodeCore {
     ) -> Self {
         let self_id = identity.fingerprint();
         let self_pubkey = identity.public_key();
+        // The bind address is the source of truth for our advertised endpoint;
+        // make `listen()` reflect it even if the caller passed a default config.
+        let mut cfg = cfg;
+        cfg.listen_addr = listen;
         let self_endpoint = Endpoint {
-            kind: ncp_transport::endpoint::KIND_UDP,
+            kind: KIND_UDP,
             host: if matches!(listen.ip(), std::net::IpAddr::V6(_)) {
                 format!("[{}]", listen.ip())
             } else {
@@ -161,6 +169,7 @@ impl NodeCore {
             channel_keys: HashMap::new(),
             seen: HashSet::new(),
             hello_sent_at: HashMap::new(),
+            contact_queried_at: HashMap::new(),
             delivery: DeliveryTracker::new(),
             outbox_tx,
             outbox_rx,
@@ -325,11 +334,17 @@ impl NodeCore {
         let _ = chat::store_event(&self.store, &event);
         // 4. Delivery status: Sent.
         self.delivery.update(event_id, DeliveryStatus::Sent);
-        // 5. Targets: synced peers that serve the channel.
+        // 5. Targets: every synced peer. This is epidemic (gossip) broadcast — we
+        // flood to all connected peers and let each one re-flood. A peer that
+        // serves/subscribes the channel surfaces the content; a pure relay that
+        // does not serve the channel simply forwards it on (see `on_relay_msg`),
+        // which is what lets a message reach members we are not directly linked
+        // to. `delivered_to` therefore counts the flood fanout, and dedup by
+        // event id bounds the cascade so it cannot loop.
         let targets: Vec<SocketAddr> = self
             .sessions
             .values()
-            .filter(|s| s.is_synced() && s.channels.contains(&channel))
+            .filter(|s| s.is_synced())
             .map(|s| s.addr)
             .collect();
         let sender_fp = *self.self_id.as_bytes();
@@ -406,54 +421,57 @@ impl NodeCore {
 
     // ---- chat: receive -----------------------------------------------------
 
-    /// Handle an inbound `RelayMsg`: accept if it is addressed to us (direct) or
-    /// we serve/subscribe its channel (broadcast); verify, dedup, store, decrypt
-    /// and surface it; then (for broadcasts) bounded re-flood to other peers.
+    /// Handle an inbound `RelayMsg`. A relay node forwards *arbitrary* messages:
+    /// it verifies the signature and re-floods to its other peers, while only the
+    /// intended recipients (a channel we serve/subscribe, or the direct-message
+    /// recipient) decrypt, store and surface the content.
+    ///
+    /// The event id is deduped *before* any forwarding so a re-flood can never
+    /// loop, and the signature is verified *before* forwarding so a relay never
+    /// amplifies a forged message.
     fn on_relay_msg(&mut self, src: SocketAddr, r: ncp_types::wire::RelayMsg) -> Vec<Outgoing> {
         let event = r.event;
         let channel = r.channel;
         let recipient = r.recipient;
-        // Decide whether this message is for us.
+        // Dedup by event id first (bounds loops + memory). Must precede forwarding.
+        if !self.note_seen(event.id) {
+            return vec![];
+        }
+        // Verify the signature before we relay anything (anti-amplification).
+        if ncp_crypto::verify_event(&event.pubkey, &event).is_err() {
+            return vec![];
+        }
+        // Is this a direct (HPKE) message, and if so is it addressed to us?
         let is_dm = matches!(event.tag("enc").and_then(|t| t.value()), Some(s) if s == chat::enc::HPKE);
         let for_us = if is_dm {
             recipient == self.self_seal_fp()
         } else {
             self.serves_or_subscribed(channel)
         };
-        if !for_us {
-            return vec![];
-        }
-        // Dedup by event id (bounds `seen`).
-        if !self.note_seen(event.id) {
-            return vec![]; // already processed → also stops floods looping
-        }
-        // Signature must verify.
-        if ncp_crypto::verify_event(&event.pubkey, &event).is_err() {
-            return vec![];
-        }
-        // Persist.
-        let _ = chat::store_event(&self.store, &event);
-        // Decrypt + surface.
-        if let Ok(Some(receipt)) =
-            chat::receipt_from_event(&self.identity, &self.channel_keys, &event, false)
-        {
-            let _ = self.outbox_tx.send(receipt);
-        }
-        // Broadcasts re-flood to other serving peers (bounded by dedup above).
-        if !is_dm {
-            let sender_fp = *recipient.as_bytes();
-            let fwd: Vec<SocketAddr> = self
-                .sessions
-                .values()
-                .filter(|s| {
-                    s.is_synced() && s.addr != src && s.channels.contains(&channel)
-                })
-                .map(|s| s.addr)
-                .collect();
-            if !fwd.is_empty() {
-                let env = chat::relay_envelopes(channel, event.clone(), sender_fp, fwd);
-                return env;
+        if for_us {
+            // Only the actual recipient persists + decrypts + surfaces. Relays
+            // never store a message they cannot read (privacy + storage bound).
+            let _ = chat::store_event(&self.store, &event);
+            if let Ok(Some(receipt)) =
+                chat::receipt_from_event(&self.identity, &self.channel_keys, &event, false)
+            {
+                let _ = self.outbox_tx.send(receipt);
             }
+        }
+        // Re-flood to every other synced peer. Direct messages are flooded too:
+        // routing is by the recipient's sealing-key fingerprint, which no relay
+        // can map to an address, so the only way to reach the recipient is to
+        // propagate the envelope through the mesh until the recipient (if
+        // present) opens it. The dedup above bounds the flood.
+        let sender_fp = *recipient.as_bytes();
+        let fwd: Vec<SocketAddr> = self
+            .sessions
+            .values()
+            .filter(|s| s.is_synced() && s.addr != src)
+            .map(|s| s.addr)
+            .collect();
+        if !fwd.is_empty() {
+            return chat::relay_envelopes(channel, event.clone(), sender_fp, fwd);
         }
         vec![]
     }
@@ -555,7 +573,8 @@ impl NodeCore {
                 let resp = self.dht.handle(&w);
                 vec![Outgoing { addr: src, wire: resp }]
             }
-            // Responses to DHT RPCs: record any new contacts, drop the rest.
+            // Responses to DHT RPCs: record any new contacts, then connect to
+            // any newly-discovered peers so the mesh forms (peer discovery).
             w @ (Wire::PingResp(_)
             | Wire::FindNodeResp(_)
             | Wire::FindValueResp(_)
@@ -564,7 +583,7 @@ impl NodeCore {
             | Wire::ContactBodiesResp(_)) => {
                 self.touch(src, now);
                 self.absorb_contacts(&w);
-                vec![]
+                self.auto_connect_discovered(src)
             }
             // Sync / relay / subscribe are handled by higher-layer tasks that
             // reuse these sessions + the store; the core just notes liveness.
@@ -650,7 +669,51 @@ impl NodeCore {
             self.hello_sent_at.insert(t, now);
             out.push(hello);
         }
+        // Contact gossip: periodically ask synced peers for their routing tables
+        // so we discover peers we are *not* directly linked to — e.g. another
+        // node that shares a hub with us — and connect to them directly. This is
+        // what makes mesh discovery converge in both directions: a single HELLO-
+        // time query is not enough when peers arrive at different times.
+        out.extend(self.poll_contacts(now));
         self.reap();
+        out
+    }
+
+    /// Ask synced peers for their routing tables (throttled per peer, capped per
+    /// tick) so newly-learned peers get connected to via [`auto_connect_discovered`]
+    /// when their responses arrive. Takes an explicit clock value so it is
+    /// deterministically testable; [`heartbeat`] passes real time.
+    fn poll_contacts(&mut self, now: i64) -> Vec<Outgoing> {
+        const CONTACT_QUERY_GAP_SECS: i64 = 5;
+        const MAX_CONTACT_QUERIES_PER_TICK: usize = 6;
+        let mut out = Vec::new();
+        let mut queried = 0;
+        let peers: Vec<SocketAddr> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.is_synced())
+            .map(|(a, _)| *a)
+            .collect();
+        for p in peers {
+            if queried >= MAX_CONTACT_QUERIES_PER_TICK {
+                break;
+            }
+            if let Some(last) = self.contact_queried_at.get(&p) {
+                if now - last < CONTACT_QUERY_GAP_SECS {
+                    continue;
+                }
+            }
+            out.push(Outgoing {
+                addr: p,
+                wire: Wire::FindNodeReq(FindNodeReq {
+                    target: self.self_id,
+                    nonce: 0,
+                    ts: now,
+                }),
+            });
+            self.contact_queried_at.insert(p, now);
+            queried += 1;
+        }
         out
     }
 
@@ -670,6 +733,9 @@ impl NodeCore {
                     self.by_id.remove(&id);
                 }
             }
+            // Drop the per-peer bookkeeping so these maps track live peers only.
+            self.hello_sent_at.remove(&a);
+            self.contact_queried_at.remove(&a);
         }
     }
 
@@ -689,6 +755,12 @@ impl NodeCore {
             .unwrap_or_default();
         let channels = hello.channels.clone();
         let s = self.sessions.entry(src).or_insert_with(|| PeerSession::new(src, now));
+        // Reply only when the handshake actually *completes* (transition to
+        // handshaked) or the peer re-authenticates (its pubkey changed). A bare
+        // repeat of an already-seen HELLO gets a contact refresh but no reply —
+        // otherwise the two sides would echo HELLOs at each other forever.
+        let completing = !s.handshake_done;
+        let reauth = s.pubkey.as_ref() != Some(&pubkey);
         s.node_id = Some(node_id);
         s.pubkey = Some(pubkey);
         s.channels = channels;
@@ -700,7 +772,7 @@ impl NodeCore {
         let contact = ncp_types::wire::Contact {
             node_id,
             endpoints: vec![Endpoint {
-                kind: ncp_transport::endpoint::KIND_UDP,
+                kind: KIND_UDP,
                 host: format_ip(&s.addr.ip()),
                 port: s.addr.port(),
             }],
@@ -708,7 +780,13 @@ impl NodeCore {
             last_seen: now,
         };
         let _ = self.dht.record_contact(contact);
-        // Reply with our own HELLO so the other side completes too.
+        if !(completing || reauth) {
+            return vec![]; // already handshaked; refresh only, no HELLO echo
+        }
+        // Reply with our own HELLO so the other side completes too, and ask them
+        // for the peers they already know (their routing table). Their answer
+        // (a FindNodeResp) is what lets a newly-connected node discover the rest
+        // of the mesh — e.g. A learns B's address from the shared hub C.
         let mine = build_hello(
             &self.identity,
             self.self_id,
@@ -716,10 +794,58 @@ impl NodeCore {
             vec!["ipv6".to_string(), "relay".to_string()],
         );
         s.last_sent = now;
-        vec![Outgoing {
-            addr: src,
-            wire: Wire::Hello(mine),
-        }]
+        vec![
+            Outgoing {
+                addr: src,
+                wire: Wire::Hello(mine),
+            },
+            Outgoing {
+                addr: src,
+                wire: Wire::FindNodeReq(FindNodeReq {
+                    target: self.self_id,
+                    nonce: 0,
+                    ts: now,
+                }),
+            },
+        ]
+    }
+
+    /// After absorbing contacts from a peer's response, initiate HELLO
+    /// handshakes to any newly-learned peers we are not already talking to. This
+    /// is what forms the peer mesh: a hub that knows several nodes hands their
+    /// addresses to each newcomer, and each newcomer connects directly. Bounded
+    /// so a large routing table cannot trigger a connect storm.
+    fn auto_connect_discovered(&mut self, src: SocketAddr) -> Vec<Outgoing> {
+        const MAX_AUTO_CONNECT: usize = 8;
+        let contacts = self.dht.known_contacts();
+        let mut out = Vec::new();
+        for c in contacts {
+            if out.len() >= MAX_AUTO_CONNECT {
+                break;
+            }
+            if c.node_id == self.self_id {
+                continue; // our own contact
+            }
+            // Take the first advertised UDP endpoint.
+            let ep = match c.endpoints.iter().find(|e| e.kind == KIND_UDP) {
+                Some(e) => e,
+                None => continue,
+            };
+            // `host` is formatted by `format_ip` (IPv6 wrapped in brackets).
+            let host = ep.host.trim_start_matches('[').trim_end_matches(']');
+            let addr = match (host.parse::<IpAddr>().ok(), ep.port) {
+                (Some(ip), port) => SocketAddr::new(ip, port),
+                _ => continue,
+            };
+            if addr == src {
+                continue; // already the peer we just heard from
+            }
+            if self.sessions.contains_key(&addr) {
+                continue; // already connected — do not reconnect
+            }
+            out.push(self.hello_to(addr));
+        }
+        out
     }
 
     fn touch(&mut self, src: SocketAddr, now: i64) {
@@ -831,6 +957,40 @@ mod tests {
         let _ = deliver(b, a, r[0].clone());
     }
 
+    /// A small in-memory network of cores keyed by listen addr. `dispatch`
+    /// routes one `Outgoing` to the core listening at its target addr (feeding
+    /// the sender's addr as `src`) and returns who generated the reply.
+    fn dispatch(
+        cores: &mut [&mut NodeCore],
+        addrs: &[SocketAddr],
+        src: usize,
+        out: Outgoing,
+    ) -> (Option<usize>, Vec<Outgoing>) {
+        let idx = addrs.iter().position(|&a| a == out.addr);
+        match idx {
+            Some(i) => (Some(i), cores[i].on_frame(addrs[src], out.wire)),
+            None => (None, vec![]),
+        }
+    }
+
+    /// Drive a seed message through the network, processing the full cascade of
+    /// replies/re-floods until the queue drains (bounded by a guard).
+    fn pump(cores: &mut [&mut NodeCore], addrs: &[SocketAddr], src: usize, seed: Outgoing) {
+        let mut queue = vec![(src, seed)];
+        let mut guard = 0;
+        while let Some((from, out)) = queue.pop() {
+            guard += 1;
+            if guard > 1000 {
+                break;
+            }
+            let (idx, resp) = dispatch(cores, addrs, from, out);
+            let Some(idx) = idx else { continue };
+            for r in resp {
+                queue.push((idx, r));
+            }
+        }
+    }
+
     #[test]
     fn heartbeat_drives_and_completes_bootstrap_handshake() {
         let mut alice = core(6601);
@@ -855,6 +1015,31 @@ mod tests {
                 .iter()
                 .any(|o| o.addr == bob_addr && matches!(o.wire, Wire::Hello(_))),
             "no handshake retry once the peer is synced"
+        );
+    }
+
+    #[test]
+    fn poll_contacts_throttles_then_resends() {
+        let mut alice = core(6701);
+        let mut bob = core(6702);
+        handshake(&mut alice, &mut bob); // both synced
+        let base = 1_000_000i64;
+        // First poll emits a contact-pull FindNodeReq to Bob.
+        let outs = alice.poll_contacts(base);
+        assert!(
+            outs.iter()
+                .any(|o| o.addr == bob.listen() && matches!(o.wire, Wire::FindNodeReq(_))),
+            "first poll should ask Bob for its routing table"
+        );
+        // Within the throttle gap: no repeat.
+        assert!(alice.poll_contacts(base + 2).is_empty());
+        // Past the gap: it asks again (so discovery keeps converging).
+        let outs2 = alice.poll_contacts(base + 6);
+        assert!(
+            outs2
+                .iter()
+                .any(|o| o.addr == bob.listen() && matches!(o.wire, Wire::FindNodeReq(_))),
+            "poll should resend once the throttle gap elapses"
         );
     }
 
@@ -962,6 +1147,57 @@ mod tests {
         assert_eq!(carol.drain_outbox().len(), 0);
     }
 
+    /// A relay node (serving neither the channel nor being the DM recipient) must
+    /// still forward an arbitrary message to its other peers, so a sender and a
+    /// recipient that are not directly linked can talk through it.
+    #[test]
+    fn relay_forwards_channel_message_to_far_peer() {
+        let ch = Id32::sha256(b"relay-chan");
+        // A and B serve the channel; R is a pure relay (serves nothing).
+        let (mut alice, _ai) = core_id(7101, vec![ch]);
+        let (mut relay, _ri) = core_id(7102, vec![]);
+        let (mut bob, _bi) = core_id(7103, vec![ch]);
+        let addrs = [alice.listen(), relay.listen(), bob.listen()];
+        // Link A↔R and R↔B (but NOT A↔B directly).
+        handshake(&mut alice, &mut relay);
+        handshake(&mut relay, &mut bob);
+        // A posts a public channel message.
+        let res = alice.send_channel_message(ch, "via relay").unwrap();
+        assert_eq!(res.delivered_to, 1); // only the relay is directly linked
+        // Drive the RelayMsg through the network; the relay must re-flood to B.
+        pump(&mut [&mut alice, &mut relay, &mut bob], &addrs, 0, res.outgoings[0].clone());
+        // B received + decrypted it even though A never talked to B directly.
+        let inbox = bob.drain_outbox();
+        assert_eq!(inbox.len(), 1, "relay must have forwarded the message to B");
+        assert_eq!(inbox[0].plaintext, "via relay");
+        assert!(!inbox[0].author_is_self);
+    }
+
+    /// Peer discovery through a shared hub: A and B both connect to hub C, and C
+    /// hands each newcomer the other's address so they connect directly.
+    #[test]
+    fn peer_discovery_via_hub() {
+        let (mut alice, _ai) = core_id(7201, vec![]);
+        let (mut bob, _bi) = core_id(7202, vec![]);
+        let (mut hub, _hi) = core_id(7203, vec![]);
+        let addrs = [alice.listen(), bob.listen(), hub.listen()];
+        // Both A and B bootstrap to the hub.
+        let seed_a = alice.hello_to(hub.listen());
+        let seed_b = bob.hello_to(hub.listen());
+        // The hub now knows both peers; drive the whole handshake + discovery cascade.
+        pump(&mut [&mut alice, &mut bob, &mut hub], &addrs, 0, seed_a);
+        pump(&mut [&mut alice, &mut bob, &mut hub], &addrs, 1, seed_b);
+        // After discovery, A and B are directly synced (not just via the hub).
+        assert!(
+            alice.session(&bob.listen()).map(|s| s.is_synced()).unwrap_or(false),
+            "A should have discovered and connected to B through the hub"
+        );
+        assert!(
+            bob.session(&alice.listen()).map(|s| s.is_synced()).unwrap_or(false),
+            "B should have discovered and connected to A through the hub"
+        );
+    }
+
     #[test]
     fn mutual_hello_handshake() {
         let mut alice = core(5001);
@@ -970,9 +1206,11 @@ mod tests {
         let hello = alice.hello_to(bob.listen());
         assert!(matches!(hello.wire, Wire::Hello(_)));
         let resp = deliver(&mut alice, &mut bob, hello);
-        // Bob replies with his HELLO.
-        assert_eq!(resp.len(), 1);
-        assert!(matches!(resp[0].wire, Wire::Hello(_)));
+        // Bob replies with his HELLO (and a contact-pull FindNodeReq).
+        assert!(resp.iter().any(|o| matches!(o.wire, Wire::Hello(_))));
+        assert!(resp
+            .iter()
+            .any(|o| matches!(o.wire, Wire::FindNodeReq(_))));
         // Alice processes Bob's HELLO → handshake complete on both.
         let _ = deliver(&mut bob, &mut alice, resp[0].clone());
         assert!(alice.session(&bob.listen()).unwrap().is_synced());

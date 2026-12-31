@@ -87,6 +87,12 @@ impl DhtNode {
         self.self_contact.clone()
     }
 
+    /// All contacts currently in the routing table (used by the node layer to
+    /// gossip peers to a newly-connected peer for mesh formation).
+    pub fn known_contacts(&self) -> Vec<Contact> {
+        self.table.all_contacts()
+    }
+
     /// Route an incoming request to the right handler.
     pub fn handle(&mut self, req: &Wire) -> Wire {
         match req {
