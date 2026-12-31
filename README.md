@@ -125,8 +125,6 @@ Both logs will show `peers connected: 1` once the signed HELLO handshake complet
 
 ## Notes
 
-- **NAT hole-punching is not wired yet** — direct IPv6 / public-IPv4 UDP works;
-  the relay/bootstrap path is what to use across NATs for now.
 - Identity material never leaves the machine; nothing is uploaded.
 - Ctrl-C stops a running node cleanly.
 
