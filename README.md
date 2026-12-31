@@ -1,15 +1,16 @@
 # NekoChannelProject (Nちゃんねる)
 
 *NCP is a future oriented chat software!*
-**This is an experimental program.**
 
 Keyless, decentralized channel chat over a Kademlia DHT with end-to-end encryption.
-Your private key is your identity — no accounts, no servers.
+Your private key *is* your identity — no accounts, no servers.
+
+#### This is an experimental program.**
 
 ## Contents
 
 - `bin/ncpd` — the node daemon (runs a full DHT node, UDP transport).
-- `bin/ncp`  — the command-line client (identity management + quick ops).
+- `bin/ncp`  — the command-line client (identity management + interactive chat).
 
 Both are statically-linked, single-file, no runtime dependencies.
 
@@ -40,13 +41,57 @@ bin/ncpd --listen 0.0.0.0:5000 --db ./ncp.db --channels <hex-channel-id>
 bin/ncpd --listen 0.0.0.0:5000 --bootstrap 1.2.3.4:5000
 ```
 
-### 3. Handy client commands
+### 3. Chat
+
+Two messaging modes share one pipeline — broadcast to a channel, or a 1:1 direct
+message. Start an interactive chat session:
 
 ```sh
-bin/ncp info --mnemonic "word ... word"   # show derived keys / node id
-bin/ncp addr --pubkey <hex-or-npub>       # encode/decode an address
-bin/ncp run  --listen 0.0.0.0:5000        # start a node (same as ncpd)
-bin/ncp ping 1.2.3.4:5000                 # keepalive ping to a peer (reports RTT)
+bin/ncp chat --listen 0.0.0.0:5000 --mnemonic "word word ... word"
+# or, to also serve/anchor a channel:
+bin/ncp chat --listen 0.0.0.0:5000 --channels <hex-channel-id> --bootstrap 1.2.3.4:5000
+```
+
+Inside the REPL:
+
+```
+join <name> [keyhex]   join a channel (optionally import its private key)
+leave <name>           leave a channel
+send [<name>] <text>   broadcast a message to everyone on the channel (1 → many)
+dm <x25519key> <text>  send an end-to-end encrypted direct message to one person
+history [name]         show recent messages on the channel
+channels / peers / id  show joined channels, connected peers, your identity
+help / quit
+```
+
+- **Channel chat** — `send` broadcasts to every peer serving/subscribed on the
+  channel. A *private* channel (imported with its key) is sealed with an AEAD
+  group key; a *public* channel is cleartext.
+- **Direct chat** — `dm` HPKE-seals the text to the recipient's X25519 sealing
+  key (shown by `ncp info` / the chat banner) so only they can open it. Both
+  parties render the conversation under one shared, order-independent id.
+
+Quick quick two-node demo:
+
+```sh
+# Terminal 1 — Alice, serving a public channel "mychan":
+bin/ncp chat --listen 0.0.0.0:5001 --channels mychan
+
+# Terminal 2 — Bob, serving the same channel, connecting to Alice:
+bin/ncp chat --listen 0.0.0.0:5002 --channels mychan --bootstrap 127.0.0.1:5001
+```
+
+In Alice's terminal: `join mychan` then `send hello bob`. Bob sees it arrive.
+
+## Handy client commands
+
+```sh
+bin/ncp gen                          # generate a new identity
+bin/ncp info [--mnemonic "word ..."] # show derived keys / node id / x25519 key
+bin/ncp addr --pubkey <hex-or-npub>  # encode/decode an address
+bin/ncp run  --listen 0.0.0.0:5000   # start a node (same as ncpd)
+bin/ncp chat --listen 0.0.0.0:5000   # start an interactive chat session
+bin/ncp ping 1.2.3.4:5000            # keepalive ping to a peer (reports RTT)
 ```
 
 ## Options reference
@@ -61,7 +106,10 @@ bin/ncp ping 1.2.3.4:5000                 # keepalive ping to a peer (reports RT
 | `--channels ID,...` | channel ids this node serves/anchors |
 | `--help` | show help |
 
-**ncp** subcommands: `gen`, `info`, `addr`, `run`, `ping`, `help`.
+**ncp chat** — same flags as `ncpd` plus `--mnemonic`, and the interactive REPL
+commands listed under *Chat* above.
+
+**ncp** subcommands: `gen`, `info`, `addr`, `run`, `chat`, `ping`, `help`.
 
 ## Two-node demo (local)
 
